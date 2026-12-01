@@ -458,16 +458,21 @@ def check_c(repo: Repo) -> list[Result]:
     owner = slug.split("/")[0]
     out: list[Result] = []
 
-    raw_issues = repo.gh_json(f"repos/{slug}/issues?state=all&per_page=100")
+    # Найстаріші першими. Issue ЛР1 заводяться першими в репозиторії, а правила
+    # ЛР1 ганяються до кінця семестру. Зі звичайним порядком, найновіші першими,
+    # під кінець семестру вони випали б за межі сторінки на сто issue і PR.
+    raw_issues = repo.gh_json(
+        f"repos/{slug}/issues?state=all&per_page=100&sort=created&direction=asc"
+    )
     if raw_issues is None:
         return [
             Result("C", code, SKIP, "GitHub API не віддав issue")
             for code in ("C1", "C2", "C3", "C4", "C5")
         ]
 
-    # Рахуються заведені студентом issue незалежно від стану: на ЛР1 одна з
-    # шести закривається через PR, а на ЛР2 закриваються ще дві. Якби правило
-    # дивилось лише на відкриті, воно карало б саме тих, хто зробив роботу.
+    # Рахуються заведені студентом issue незалежно від стану: на ЛР1 через PR
+    # закривається issue «Паспорт проєкту», а на ЛР2 ще дві з беклогу. Якби
+    # правило дивилось лише на відкриті, воно карало б саме тих, хто зробив роботу.
     issues = [
         item
         for item in raw_issues
@@ -762,7 +767,12 @@ def check_lr2_process(repo: Repo) -> list[Result]:
     else:
         out.append(Result("C", "C5", FAIL, "не за Conventional Commits: " + "; ".join(bad[:3])))
 
-    if any(re.search(r"revert", line, re.IGNORECASE) for line in subjects):
+    # Відкат шукається по всій історії main. Правила ЛР2 ганяються до кінця
+    # семестру, і вікно з тридцяти останніх комітів через тридцять злиттів
+    # розминулося б із відкатом, зробленим на ЛР2.
+    full = repo.run(["git", "log", "--format=%s", ref])
+    history = full.stdout.splitlines() if full.returncode == 0 else subjects
+    if any(re.search(r"revert", line, re.IGNORECASE) for line in history):
         out.append(Result("C", "C6", OK, "у main є коміт відкату"))
     else:
         out.append(Result("C", "C6", FAIL, "у main немає коміта, у назві якого є слово revert"))
@@ -791,9 +801,7 @@ def codeowners(repo: Repo) -> str | None:
 
 def adr_files(repo: Repo) -> list[str]:
     return sorted(
-        name
-        for name in repo.tracked_files()
-        if re.fullmatch(r"docs/adr/\d{4}-[^/]+\.md", name)
+        name for name in repo.tracked_files() if re.fullmatch(r"docs/adr/\d{4}-[^/]+\.md", name)
     )
 
 
@@ -821,13 +829,9 @@ def check_lr3_files(repo: Repo) -> list[Result]:
 
     records = adr_files(repo)
     if len(records) < 2:
-        out.append(
-            Result("A", "A4", FAIL, f"ADR у docs/adr знайдено {len(records)}, потрібно два")
-        )
+        out.append(Result("A", "A4", FAIL, f"ADR у docs/adr знайдено {len(records)}, потрібно два"))
         out.append(Result("A", "A5", FAIL, "немає двох ADR, розділи перевіряти нема в чому"))
-        out.append(
-            Result("A", "A6", FAIL, "немає двох ADR, посилання на PR не перевірити")
-        )
+        out.append(Result("A", "A6", FAIL, "немає двох ADR, посилання на PR не перевірити"))
     else:
         out.append(Result("A", "A4", OK, f"ADR знайдено: {len(records)}"))
         broken = []
@@ -926,11 +930,12 @@ def pricing_refactored(repo: Repo) -> Result:
     except SyntaxError as error:
         return Result("B", "B2", FAIL, f"legacy/pricing.py не парситься: {error}")
 
+    # Константа з анотацією типу (RATE: float = 0.05) теж названа константа.
     constants = [
         target.id
         for node in tree.body
-        if isinstance(node, ast.Assign)
-        for target in node.targets
+        if isinstance(node, ast.Assign | ast.AnnAssign)
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
         if isinstance(target, ast.Name) and target.id.isupper()
     ]
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
@@ -960,6 +965,25 @@ def refactor_pull_request(repo: Repo, slug: str) -> dict | None:
     if not isinstance(found, list) or not found:
         return None
     return found[0]
+
+
+def review_comments(repo: Repo, endpoint: str) -> list | None:
+    """Усі коментарі до рядків pull request, сторінка за сторінкою.
+
+    GitHub віддає по 30 коментарів за замовчуванням, а на запасних PR курсу
+    коментують десятки студентів: без сторінок пізнім рев'юерам приходив нуль.
+    """
+    found: list = []
+    for page in range(1, 21):
+        chunk = repo.gh_json(f"{endpoint}?per_page=100&page={page}")
+        if chunk is None:
+            return None if page == 1 else found
+        if not isinstance(chunk, list):
+            return None
+        found.extend(chunk)
+        if len(chunk) < 100:
+            break
+    return found
 
 
 def check_lr3_process(repo: Repo) -> list[Result]:
@@ -1003,9 +1027,7 @@ def check_lr3_process(repo: Repo) -> list[Result]:
                 )
             )
         elif not merged or hours >= 24:
-            out.append(
-                Result("C", "C2", OK, f"pull request #{number} чекав {hours:.0f} год")
-            )
+            out.append(Result("C", "C2", OK, f"pull request #{number} чекав {hours:.0f} год"))
         else:
             out.append(
                 Result(
@@ -1020,12 +1042,8 @@ def check_lr3_process(repo: Repo) -> list[Result]:
     log = repo.read("docs/review-log.md") or ""
     targets = {found for found in PR_LINK.findall(log) if found[0].lower() != login.lower()}
     if not targets:
-        out.append(
-            Result("C", "C3", FAIL, "у docs/review-log.md немає чужих pull request")
-        )
-        out.append(
-            Result("C", "C4", SKIP, "немає чужих pull request, теги не перевірити")
-        )
+        out.append(Result("C", "C3", FAIL, "у docs/review-log.md немає чужих pull request"))
+        out.append(Result("C", "C4", SKIP, "немає чужих pull request, теги не перевірити"))
         return out
 
     good = []
@@ -1033,14 +1051,17 @@ def check_lr3_process(repo: Repo) -> list[Result]:
     untagged = []
     unreadable = []
     for owner, name, number in sorted(targets):
-        comments = repo.gh_json(f"repos/{owner}/{name}/pulls/{number}/comments")
+        comments = review_comments(repo, f"repos/{owner}/{name}/pulls/{number}/comments")
         if comments is None:
             unreadable.append(f"{owner}/{name}#{number}")
             continue
+        # Відповідь у треді це розмова, а не нове зауваження: вона не рахується в
+        # три коментарі і не мусить мати позначки.
         mine = [
             item
             for item in comments
             if isinstance(item, dict)
+            and not item.get("in_reply_to_id")
             and (item.get("user") or {}).get("login", "").lower() == login.lower()
         ]
         if len(mine) < 3:
@@ -1576,9 +1597,7 @@ def check_lr5_pipeline(repo: Repo) -> list[Result]:
         if runs is None:
             out.append(Result("B", code, SKIP, f"GitHub API не віддав прогони {workflow}"))
         elif not runs:
-            out.append(
-                Result("B", code, FAIL, f"{workflow} жодного разу не відпрацював на main")
-            )
+            out.append(Result("B", code, FAIL, f"{workflow} жодного разу не відпрацював на main"))
         elif runs[0].get("conclusion") == "success":
             number = runs[0].get("run_number")
             out.append(Result("B", code, OK, f"на main {title} зелений (#{number})"))
@@ -1637,9 +1656,7 @@ def check_lr5_agreement(repo: Repo) -> list[Result]:
                 out.append(Result("C", "C1", SKIP, "змержених pull request немає"))
             elif len(odd) <= 1:
                 fit = len(used) - len(odd)
-                out.append(
-                    Result("C", "C1", OK, f"гілки за угодою ({shown}): {fit} з {len(used)}")
-                )
+                out.append(Result("C", "C1", OK, f"гілки за угодою ({shown}): {fit} з {len(used)}"))
             else:
                 out.append(
                     Result(
@@ -3119,6 +3136,8 @@ def run_lr7(repo: Repo, run_slow: bool) -> list[Result]:
         check_lr7_files(repo) + check_lr7_settings(repo, run_slow) + check_lr7_process(repo),
         "ЛР7",
     )
+
+
 # --------------------------------------------------------------------------- #
 # ЛР8. Документація як код і onboarding
 # --------------------------------------------------------------------------- #
@@ -3616,8 +3635,6 @@ def run_lr8(repo: Repo, run_slow: bool) -> list[Result]:
         check_lr8_files(repo) + check_lr8_site(repo) + check_lr8_process(repo),
         "ЛР8",
     )
-
-
 
 
 # --------------------------------------------------------------------------- #
@@ -5531,7 +5548,27 @@ def show_rotation(repo: Repo) -> int:
     return 0
 
 
+def hide_course_copy() -> None:
+    """Пайплайн курсу кладе свіжий валідатор у .course/ всередині репозиторію.
+
+    З ЛР3 make lint перевіряє форматування всього дерева, і без цього файла ruff
+    читав би й .course/check.py: студент отримував би червоний ЛР1.B2 за файл,
+    якого в нього немає, а зміна line-length у його pyproject.toml червонила б
+    знову. ruff поважає .gitignore, тому тека ховається одним рядком.
+    """
+    here = Path(__file__).resolve().parent
+    if here.name != ".course":
+        return
+    marker = here / ".gitignore"
+    try:
+        if not marker.exists():
+            marker.write_text("*\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def main() -> int:
+    hide_course_copy()
     parser = argparse.ArgumentParser(description="Валідатор репозиторію курсу")
     parser.add_argument("--repo", default=".", help="каталог репозиторію")
     parser.add_argument("--lr", type=int, help="номер роботи, за замовчуванням з tools/course.json")
