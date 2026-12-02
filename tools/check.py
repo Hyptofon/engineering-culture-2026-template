@@ -5076,10 +5076,21 @@ METRIC_NAMES = (
     "Частка невдалих змін",
     "Час відновлення",
 )
+# Як метрику впізнають у тексті ретро. У реченні назва відмінюється: «частку
+# невдалих змін», «часу відновлення», тому шукається основа без закінчення, а
+# поруч англійська назва зі слайдів L1, яку умова дає як відповідність.
+METRIC_MARKS = {
+    "Частота поставки": ("частот", "deployment frequency"),
+    "Час проходження зміни": ("проходжен", "lead time"),
+    "Частка невдалих змін": ("невдал", "change fail", "cfr"),
+    "Час відновлення": ("відновлен", "recovery time"),
+}
 WEEK_ROW = re.compile(r"^\|\s*\d{4}-\d{2}-\d{2}\s*\|")
 SPLIT_ROW = re.compile(r"^\|\s*(до|від)\s+\d{4}-\d{2}-\d{2}\s*\|")
 ANY_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}\.\d{2}\.\d{4}\b")
-ISSUE_REF = re.compile(r"#(\d+)\b")
+# Номер issue чи pull request. Помічники курсу пишуть номери і як #40, і як №40,
+# тож студент може взяти будь-який запис.
+ISSUE_REF = re.compile(r"(?:#|№\s?)(\d+)\b")
 COMMIT_REF = re.compile(r"\b[0-9a-f]{7,40}\b")
 
 
@@ -5307,7 +5318,8 @@ def check_lr12_retro(repo: Repo) -> list[Result]:
         out.append(Result("A", "A9", OK, "три зміни з термінами, одна зі слідом"))
 
     lies = parts["брешуть"] or ""
-    named = [name for name in METRIC_NAMES if name.lower()[:12] in lies.lower()]
+    low = lies.lower()
+    named = [name for name, marks in METRIC_MARKS.items() if any(mark in low for mark in marks)]
     if not lies.strip():
         out.append(Result("A", "A10", FAIL, "розділ про брехливі цифри порожній"))
     elif not named:
