@@ -1645,10 +1645,15 @@ def check_lr5_agreement(repo: Repo) -> list[Result]:
         if pulls is None:
             out.append(Result("C", "C1", SKIP, "GitHub API не віддав pull request"))
         else:
+            # Гілки dependabot/... називає бот, а не студент, і злиття його PR на
+            # ЛР7 дозволене. Інакше друге таке злиття робило б C1 червоним до
+            # кінця семестру без вини студента.
             used = [
-                (item.get("head") or {}).get("ref", "")
+                ref
                 for item in pulls
-                if item.get("merged_at") and (item.get("head") or {}).get("ref")
+                if item.get("merged_at")
+                and (ref := (item.get("head") or {}).get("ref", ""))
+                and not ref.startswith("dependabot/")
             ]
             odd = [name for name in used if not any(name.lower().startswith(p) for p in declared)]
             shown = ", ".join(sorted(declared)[:5])
@@ -2217,6 +2222,14 @@ def run_release_image(repo: Repo) -> Result:
             "команда в README не публікує порт (-p хост:контейнер), сервіс буде недосяжний",
         )
 
+    # Реліз збирає раннер під linux/amd64. З листопада 2026 ubuntu-latest має
+    # Docker 29, і в GHCR лягає індекс з атестацією замість одного маніфесту.
+    # На Mac з Apple Silicon docker run без платформи такий образ не бере:
+    # no matching manifest for linux/arm64/v8. Явна платформа працює для обох
+    # форм, а на машині amd64 нічого не міняє.
+    if not any(item == "--platform" or item.startswith("--platform=") for item in cleaned):
+        cleaned = ["--platform", "linux/amd64"] + cleaned
+
     name = f"course-check-{os.getpid()}"
     try:
         started = repo.run(["docker", "run", "-d", "--name", name] + cleaned, timeout=600)
@@ -2442,7 +2455,9 @@ COMMIT_HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
 CANDIDATE_SECRET = re.compile(r"\b[A-Za-z0-9]{40}\b")
 KEY_LITERAL = re.compile(rf"{KEY_NAME}\s*[:=]\s*[\"'][^\"'\n]{{16,}}[\"']")
 KEY_IMPORT = re.compile(rf"from\s+app\.\w+\s+import\s+[^\n]*\b{KEY_NAME}\b")
-SCANNER = re.compile(r"gitleaks|trufflehog", re.IGNORECASE)
+# Запасний шлях умови для тих, у кого не працює Docker, це пошук по історії
+# командою git log -p, і назва сканера тоді в розділі може не прозвучати.
+SCANNER = re.compile(r"gitleaks|trufflehog|git log -p", re.IGNORECASE)
 VERSION_SPEC = re.compile(
     rf"^\s*[\"']?{CHALLENGE_PACKAGE}\s*(==|>=|~=|>)\s*(\d+(?:\.\d+)*)", re.IGNORECASE | re.MULTILINE
 )
@@ -2471,23 +2486,36 @@ def challenge_token(repo: Repo) -> str | None:
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s")
 
 
-def doc_section(text: str, heading_pattern: str) -> str | None:
+def doc_section(text: str, heading_pattern: str, prefer: int | None = None) -> str | None:
     """Тіло розділу разом з його підрозділами.
 
     section_text зупиняється на будь-якому рядку з решітки, а docs/security.md
     природно ділиться на підрозділи третього рівня і цитує вивід, де рядок
     може починатись з «#1». Тут заголовок це решітки з пробілом поза блоком
     коду, а розділ закінчується лише заголовком того самого або вищого рівня.
+
+    prefer задає рівень, який шукається першим, і лише без збігу на ньому
+    береться будь-який. Умова ЛР7 ставить п'ять розділів на другий рівень, і
+    без цього підрозділ «Знахідки сканера» у витоку перехоплював би розділ
+    «Знахідка OWASP», бо стоїть раніше і теж містить «знахідк».
     """
     lines = text.splitlines()
-    start, level, fenced = None, 0, False
-    for index, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            fenced = not fenced
-            continue
-        found = None if fenced else HEADING.match(line)
-        if found and re.search(heading_pattern, line, re.IGNORECASE):
-            start, level = index + 1, len(found.group(1))
+    start, level = None, 0
+    for wanted in (prefer, None) if prefer else (None,):
+        fenced = False
+        for index, line in enumerate(lines):
+            if line.lstrip().startswith("```"):
+                fenced = not fenced
+                continue
+            found = None if fenced else HEADING.match(line)
+            if (
+                found
+                and (wanted is None or len(found.group(1)) == wanted)
+                and re.search(heading_pattern, line, re.IGNORECASE)
+            ):
+                start, level = index + 1, len(found.group(1))
+                break
+        if start is not None:
             break
     if start is None:
         return None
@@ -2552,7 +2580,7 @@ def check_lr7_files(repo: Repo) -> list[Result]:
     else:
         missing = []
         for title, pattern in SECURITY_SECTIONS:
-            body = doc_section(doc, pattern)
+            body = doc_section(doc, pattern, prefer=2)
             if body is None:
                 missing.append(title)
             else:
@@ -2606,8 +2634,9 @@ def check_lr7_files(repo: Repo) -> list[Result]:
                         "A",
                         "A3",
                         FAIL,
-                        "у розділі про витік немає хеша коміту, у якому секрет з'явився: "
-                        "візьміть його з рядка Commit у виводі сканера",
+                        "у розділі про витік немає хеша коміту з main, у якому секрет "
+                        "з'явився: git log --diff-filter=A --format=%h main -- "
+                        "src/app/summary.py",
                     )
                 )
 
@@ -3050,7 +3079,24 @@ def check_lr7_process(repo: Repo) -> list[Result]:
             ["git", "show", "--format=", fix, "--", "pyproject.toml", "requirements.txt"]
         ).stdout
         bumped = re.search(rf"^\+[^\n]*{CHALLENGE_PACKAGE}", shown, re.MULTILINE | re.IGNORECASE)
-        if bumped is None:
+        # До кроку 6 останній коміт з вразливим рядком це той, що його приніс.
+        # Без цієї гілки правило казало б, що оновлення прийшло разом з викликом.
+        introduced = re.search(
+            rf"^\+[^\n]*{CHALLENGE_PACKAGE}=={re.escape(VULNERABLE_PIN)}",
+            shown,
+            re.MULTILINE | re.IGNORECASE,
+        )
+        if introduced:
+            out.append(
+                Result(
+                    "C",
+                    "C3",
+                    FAIL,
+                    f"оновлення {CHALLENGE_PACKAGE} у main ще немає: останній коміт з "
+                    f"{CHALLENGE_PACKAGE}=={VULNERABLE_PIN} ({fix[:7]}) цю версію приніс",
+                )
+            )
+        elif bumped is None:
             out.append(
                 Result(
                     "C",
@@ -3093,7 +3139,7 @@ def check_lr7_process(repo: Repo) -> list[Result]:
                 )
 
     doc = repo.read(SECURITY_DOC) or ""
-    body = doc_section(doc, SECURITY_SECTIONS[4][1]) or ""
+    body = doc_section(doc, SECURITY_SECTIONS[4][1], prefer=2) or ""
     numbers = [int(item) for item in PR_REF.findall(body)]
     if not numbers:
         out.append(
@@ -3164,6 +3210,10 @@ FALLBACK_ONBOARDING_REPO = "LyahovchukSergiy/sensor-log"
 ISSUE_LINK = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/issues/(\d+)")
 CODE_FENCE = re.compile(r"^\s*```", re.MULTILINE)
 MINUTES = re.compile(r"\b(\d{1,3})\s*(хвилин|хв\b|minute|min\b)", re.IGNORECASE)
+# Звіт про onboarding відрізняється від інших чужих issue назвою. Питання блоків
+# D і E приходять issue «ЛРN: питання на розуміння» з акаунта викладача з ЛР1, і
+# без цього фільтра C2 брав би найстарішу з них за звіт.
+REPORT_TITLE = re.compile(r"onboarding|онбординг|звіт|readme", re.IGNORECASE)
 
 
 def added_at(repo: Repo, path: str) -> str | None:
@@ -3192,6 +3242,10 @@ def new_adr(repo: Repo) -> tuple[str | None, str]:
         return None, "дати додавання ADR не читаються з історії"
     dated.sort()
     when_newest, newest = dated[-1]
+    # Третій запис ЛР3 не дає, тому за трьох і більше найпізніший і є новий. Без
+    # цього борг ЛР6 чи ЛР7, закритий після ADR ЛР8, робив би A5 червоним.
+    if len(dated) >= 3:
+        return newest, "ADR більше двох, а ЛР3 дає два: найпізніший і є новий"
 
     anchors = [added_at(repo, name) for name in ("docs/security.md", "CHANGELOG.md")]
     anchors = [value for value in anchors if value]
@@ -3354,7 +3408,7 @@ def check_lr8_files(repo: Repo) -> list[Result]:
     if onboarding is None:
         out.append(Result("A", "A10", FAIL, f"{ONBOARDING_DOC} не знайдено"))
     else:
-        mine = doc_section(onboarding, r"звіт, який (написав|я)|мій звіт|написав я")
+        mine = doc_section(onboarding, r"звіт, який (написа|я)|мій звіт|написал?а? я")
         about = doc_section(onboarding, r"зауваження|про мій|про мене")
         links = ISSUE_LINK.findall(onboarding)
         problems = []
@@ -3456,6 +3510,17 @@ def check_lr8_site(repo: Repo) -> list[Result]:
         out.append(Result("B", "B2", FAIL, "прогонів workflow сайту на main не знайдено"))
     elif items[0].get("conclusion") == "success":
         out.append(Result("B", "B2", OK, "останній прогін workflow сайту зелений"))
+    elif items[0].get("status") != "completed":
+        # Злиття в main запускає сайт і цю перевірку одночасно.
+        out.append(
+            Result(
+                "B",
+                "B2",
+                SKIP,
+                "прогін сайту ще йде: коли він закінчиться, перезапустіть «Перевірку курсу» "
+                "кнопкою Run workflow",
+            )
+        )
     else:
         out.append(
             Result(
@@ -3571,7 +3636,10 @@ def check_lr8_process(repo: Repo) -> list[Result]:
         return out
 
     foreign = [
-        item for item in mine if (item.get("user") or {}).get("login", "").lower() != login.lower()
+        item
+        for item in mine
+        if (item.get("user") or {}).get("login", "").lower() != login.lower()
+        and REPORT_TITLE.search(item.get("title") or "")
     ]
     if not foreign:
         out.append(
@@ -4144,7 +4212,9 @@ PM_SECTIONS = (
     ("дії", r"^\W*дії|action items|дії\b"),
 )
 CLOCK = re.compile(r"\b([01]?\d|2[0-3]):[0-5]\d(:[0-5]\d)?\b")
-PR_NUMBER = re.compile(r"#(\d+)|/pull/(\d+)")
+# «№45» природний для українського тексту, і помічники курсу самі так пишуть
+# номери PR. Без нього дія з номером виглядала б для A7 і C2 як дія без номера.
+PR_NUMBER = re.compile(r"(?:#|№\s?)(\d+)|/pull/(\d+)")
 DONE_WORD = re.compile(r"зроблен|виконан|done|closed", re.IGNORECASE)
 
 
@@ -4313,56 +4383,84 @@ def check_lr10_runbook(repo: Repo) -> list[Result]:
     return [Result("A", "A9", OK, "runbook має розділ про аварію з командами")]
 
 
+INCIDENT_MARKER = "ЗОНД-ЛР10 "
+# Модуль курсу падає лише після того, як вікно вперше оновилось, тобто через
+# девʼяносто секунд після старту. Свіжопіднятий сервіс на девʼяти запитах цього
+# не показує ніколи, і правило було б зеленим на незакритій аварії. Тому зонд
+# зсуває початок вікна в минуле: стан той самий, що на третій хвилині
+# навантаження. Без модуля або з переписаним вікном зсув нічого не робить.
+INCIDENT_PROBE = f'''import importlib
+import json
+
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+try:
+    archive = importlib.import_module("app.archive")
+except Exception:
+    archive = None
+window = getattr(archive, "window", None)
+if window is not None and isinstance(getattr(window, "_started", None), (int, float)):
+    window._started -= 10**6
+client = TestClient(app, raise_server_exceptions=False)
+codes = [client.get("/items").status_code for _ in range(9)]
+print("{INCIDENT_MARKER}" + json.dumps(codes))
+'''
+
+
 def check_lr10_service(repo: Repo, run_slow: bool) -> list[Result]:
     if not run_slow:
         return [Result("B", "B1", SKIP, "сервіс не піднімався, додайте --slow")]
 
-    port = free_port()
-    env = dict(
-        os.environ,
-        APP_HOST="127.0.0.1",
-        APP_PORT=str(port),
-        APP_ENV=os.environ.get("APP_ENV") or "local",
-        APP_RELOAD="0",
-        PYTHONPATH=str(repo.path / "src"),
-    )
-    python = repo.path / ".venv" / "bin" / "python"
-    interpreter = str(python) if python.exists() else sys.executable
-    base = f"http://127.0.0.1:{port}"
-    process = subprocess.Popen(
-        [interpreter, "-m", "app"],
-        cwd=repo.path,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        for _ in range(30):
-            time.sleep(1)
-            if http_status(f"{base}/health", {}) == 200:
-                break
-        else:
-            return [Result("B", "B1", FAIL, "сервіс не відповів на /health за 30 секунд")]
+    python = student_python(repo)
+    if python is None:
+        return [Result("B", "B1", SKIP, "немає .venv, спершу make install")]
 
-        codes = [http_status(f"{base}/items", {}) for _ in range(9)]
-        broken = [code for code in codes if code is not None and code >= 500]
-        if broken:
-            return [
-                Result(
-                    "B",
-                    "B1",
-                    FAIL,
-                    f"з девʼяти запитів на /items {len(broken)} відповіли 500: "
-                    "інцидент не закритий, аварія досі в main",
-                )
-            ]
-        return [Result("B", "B1", OK, "сервіс після інциденту живий, девʼять запитів без 500")]
-    finally:
-        process.terminate()
+    with tempfile.TemporaryDirectory() as raw:
+        script = Path(raw) / "probe.py"
+        script.write_text(INCIDENT_PROBE, encoding="utf-8")
+        env = dict(
+            os.environ,
+            APP_ENV=os.environ.get("APP_ENV") or "local",
+            PYTHONPATH=str(repo.path / "src"),
+            PYTHONIOENCODING="utf-8",
+        )
         try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
+            done = subprocess.run(
+                [str(python), str(script)],
+                cwd=raw,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return [Result("B", "B1", FAIL, f"застосунок не піднявся: {type(error).__name__}")]
+
+    codes = None
+    for line in done.stdout.splitlines():
+        if line.startswith(INCIDENT_MARKER):
+            try:
+                codes = json.loads(line[len(INCIDENT_MARKER) :])
+            except json.JSONDecodeError:
+                codes = None
+    if not isinstance(codes, list):
+        tail = (done.stderr or done.stdout).strip().splitlines()[-2:]
+        return [Result("B", "B1", FAIL, "застосунок не піднявся: " + " / ".join(tail))]
+
+    broken = [code for code in codes if isinstance(code, int) and code >= 500]
+    if broken:
+        return [
+            Result(
+                "B",
+                "B1",
+                FAIL,
+                f"з девʼяти запитів на /items {len(broken)} відповіли 500: "
+                "інцидент не закритий, аварія досі в main",
+            )
+        ]
+    return [Result("B", "B1", OK, "сервіс після інциденту живий, девʼять запитів без 500")]
 
 
 def check_lr10_process(repo: Repo) -> list[Result]:
