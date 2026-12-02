@@ -5486,9 +5486,10 @@ def run_lr12(repo: Repo, run_slow: bool) -> list[Result]:
 # ЛР13. Перевірка портфеля і допуск до екзамену
 # --------------------------------------------------------------------------- #
 
-# Балів ця пара не дає і нової роботи не приносить, тому правил тут рівно три.
-# Вони відповідають на три питання, які вирішуються перед сесією: чи зібраний
-# портфель, чи піднімається реліз і чи закриті зауваження викладача.
+# Балів ця пара не дає і нової роботи не приносить, тому правил тут рівно два.
+# Вони відповідають на два питання, з яких викладач складає усний звіт на парі:
+# чи зібраний портфель і чи піднімається реліз. Звіт на парі усний, тому правила
+# про issue із зауваженнями тут немає.
 
 PORTFOLIO_FILES = (
     ("README.md", "ЛР1"),
@@ -5506,8 +5507,6 @@ PORTFOLIO_DIRS = (
     ("docs/postmortems", "ЛР10"),
     ("docs/ai-log", "ЛР11"),
 )
-REMARKS_TITLE = re.compile(r"зауваження", re.IGNORECASE)
-UNCHECKED = re.compile(r"^\s*[-*]\s*\[ \]", re.MULTILINE)
 
 
 def portfolio_check(repo: Repo) -> Result:
@@ -5524,34 +5523,6 @@ def portfolio_check(repo: Repo) -> Result:
     return Result("A", "A1", OK, f"портфель повний, усіх {total} частин на місці")
 
 
-def remarks_issue(repo: Repo, slug: str) -> dict | None:
-    found = repo.gh_json(f"repos/{slug}/issues?state=all&per_page=100")
-    if not isinstance(found, list):
-        return None
-    for item in found:
-        if not isinstance(item, dict) or "pull_request" in item:
-            continue
-        if REMARKS_TITLE.search(item.get("title") or ""):
-            return item
-    return None
-
-
-def check_lr13_remarks(repo: Repo) -> Result:
-    slug = repo.slug()
-    if not repo.gh_available() or slug is None:
-        return Result("C", "C1", SKIP, "потрібен gh і remote origin")
-    issue = remarks_issue(repo, slug)
-    if issue is None:
-        return Result("C", "C1", SKIP, "issue із зауваженнями ще не видана")
-    number = issue.get("number")
-    left = len(UNCHECKED.findall(issue.get("body") or ""))
-    if issue.get("state") == "closed":
-        return Result("C", "C1", OK, f"зауваження закриті, issue #{number}")
-    if left:
-        return Result("C", "C1", FAIL, f"у issue #{number} лишилось незакритих зауважень: {left}")
-    return Result("C", "C1", FAIL, f"issue #{number} із зауваженнями ще відкрита")
-
-
 def check_lr13_image(repo: Repo) -> Result:
     if not OPTIONS["image"]:
         return Result("B", "B1", SKIP, "образ не піднімався, додайте --image")
@@ -5563,7 +5534,7 @@ def check_lr13_image(repo: Repo) -> Result:
 
 def run_lr13(repo: Repo, run_slow: bool) -> list[Result]:
     return run_lr12(repo, run_slow) + prefixed(
-        [portfolio_check(repo), check_lr13_image(repo), check_lr13_remarks(repo)],
+        [portfolio_check(repo), check_lr13_image(repo)],
         "ЛР13",
     )
 
